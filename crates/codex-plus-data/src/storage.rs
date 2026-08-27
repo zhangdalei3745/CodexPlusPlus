@@ -3,7 +3,7 @@ use codex_plus_core::models::{DeleteResult, DeleteStatus, SessionRef};
 use rusqlite::types::{ToSqlOutput, Value as SqlValue, ValueRef};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, ToSql};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use std::fs;
 use std::fs::File;
@@ -14,6 +14,7 @@ pub fn delete_local_from_paths(
     db_paths: impl IntoIterator<Item = PathBuf>,
     backup_store: BackupStore,
     session: &SessionRef,
+    codex_home: Option<&Path>,
 ) -> DeleteResult {
     let db_paths = db_paths.into_iter().collect::<Vec<_>>();
     let resolved_session = match resolve_transient_codex_thread_session(&db_paths, session) {
@@ -28,7 +29,11 @@ pub fn delete_local_from_paths(
     let mut deleted_count = 0usize;
     let mut backup_tokens = Vec::new();
     for db_path in db_paths {
-        let adapter = SQLiteStorageAdapter::new(db_path, backup_store.clone());
+        let adapter = match codex_home {
+            Some(home) => SQLiteStorageAdapter::new(db_path, backup_store.clone())
+                .with_codex_home(home),
+            None => SQLiteStorageAdapter::new(db_path, backup_store.clone()),
+        };
         let candidate_result = adapter.delete_local(&resolved_session);
         if matches!(candidate_result.status, DeleteStatus::LocalDeleted) {
             deleted_count += 1;
@@ -44,6 +49,29 @@ pub fn delete_local_from_paths(
         result.message = format!("已从 {deleted_count} 个本地存储删除");
         result.undo_token = Some(json!(backup_tokens).to_string());
         result.backup_path = None;
+    }
+    // 纯 API 模式（model_provider = "custom"）下 threads 表是空的，上面每个库都查不到
+    // 记录，于是直接返回「Thread not found in local storage」而会话行仍留在列表里
+    // ——因为 UI 读的是 session_index.jsonl，那条记录没人清（#1998）。
+    //
+    // 数据库里没有不代表索引里没有，这里退一步清索引：真清掉了就算删除成功，
+    // 索引里也没有才是真的找不到。
+    if deleted_count == 0
+        && matches!(result.status, DeleteStatus::Failed)
+        && let Some(home) = codex_home
+    {
+        let thread_id = normalize_codex_thread_id(&session.session_id);
+        match crate::provider_sync::remove_session_index_entry(home, &thread_id) {
+            Ok(removed) if removed > 0 => {
+                result.status = DeleteStatus::LocalDeleted;
+                result.message = format!("已从 session_index.jsonl 清理 {removed} 条记录");
+            }
+            Ok(_) => {}
+            Err(error) => {
+                result.message =
+                    format!("{}；session_index.jsonl 清理失败：{error}", result.message);
+            }
+        }
     }
     result
 }
@@ -132,6 +160,7 @@ pub struct SQLiteStorageAdapter {
     db_path: PathBuf,
     backup_store: BackupStore,
     allowed_db_paths: Vec<PathBuf>,
+    codex_home: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +168,33 @@ enum SchemaKind {
     GenericSessions,
     CodexThreads,
     CodexAutomationRuns,
+}
+
+fn codex_thread_filter(db: &Connection) -> anyhow::Result<String> {
+    let mut subagent_filters = Vec::new();
+    if has_table(db, "thread_spawn_edges")?
+        && table_columns(db, "thread_spawn_edges")?
+            .iter()
+            .any(|column| column == "child_thread_id")
+    {
+        subagent_filters.push(
+            "NOT EXISTS (SELECT 1 FROM thread_spawn_edges e WHERE e.child_thread_id = threads.id)",
+        );
+    }
+    if has_table(db, "agent_job_items")?
+        && table_columns(db, "agent_job_items")?
+            .iter()
+            .any(|column| column == "assigned_thread_id")
+    {
+        subagent_filters.push(
+            "NOT EXISTS (SELECT 1 FROM agent_job_items j WHERE j.assigned_thread_id = threads.id)",
+        );
+    }
+    Ok(if subagent_filters.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", subagent_filters.join(" AND "))
+    })
 }
 
 fn sqlite_limit(limit: usize) -> i64 {
@@ -174,6 +230,7 @@ impl SQLiteStorageAdapter {
             allowed_db_paths: vec![db_path.clone()],
             db_path,
             backup_store,
+            codex_home: None,
         }
     }
 
@@ -183,6 +240,11 @@ impl SQLiteStorageAdapter {
                 self.allowed_db_paths.push(db_path);
             }
         }
+        self
+    }
+
+    pub fn with_codex_home(mut self, codex_home: impl Into<PathBuf>) -> Self {
+        self.codex_home = Some(codex_home.into());
         self
     }
 
@@ -207,7 +269,27 @@ impl SQLiteStorageAdapter {
                 )),
             }
         })();
-        result.unwrap_or_else(|err| failed(&session.session_id, err.to_string()))
+        let mut result = result.unwrap_or_else(|err| failed(&session.session_id, err.to_string()));
+        // 删成功就一并清 session_index.jsonl。
+        //
+        // 放在这个统一出口而不是各个 delete_* 里：三种 schema 里原先只有
+        // delete_codex_thread 清了索引，另外两种删掉数据库行却把索引条目留着，
+        // 于是重启后 UI 从索引读，会话又冒出来，再删再冒（#1979）。放在出口
+        // 处理，将来加新 schema 也不会漏。
+        //
+        // delete_codex_thread 里那次调用保留：它需要把清理失败并进自己那条
+        // 「数据库已删但文件删除失败」的消息里；这里对已清理过的再调一次是幂等的
+        // （条目已不在，返回 0）。
+        if matches!(result.status, DeleteStatus::LocalDeleted)
+            && let Some(home) = self.codex_home.as_deref()
+        {
+            let thread_id = normalize_codex_thread_id(&session.session_id);
+            if let Err(error) = crate::provider_sync::remove_session_index_entry(home, &thread_id) {
+                result.message =
+                    format!("{}；session_index.jsonl 清理失败：{error}", result.message);
+            }
+        }
+        result
     }
 
     pub fn list_local_sessions(&self) -> anyhow::Result<Vec<LocalSession>> {
@@ -224,6 +306,26 @@ impl SQLiteStorageAdapter {
             Some(SchemaKind::CodexAutomationRuns) => self.list_codex_automation_runs(&db, limit),
             _ => anyhow::bail!("Unsupported local storage schema"),
         }
+    }
+
+    pub fn list_local_session_ids(&self) -> anyhow::Result<Vec<String>> {
+        if !self.db_path.exists() {
+            return Ok(Vec::new());
+        }
+        let db = Connection::open(&self.db_path)?;
+        let (table, id_column, filter) = match schema_kind(&db)? {
+            Some(SchemaKind::CodexThreads) => ("threads", "id", codex_thread_filter(&db)?),
+            Some(SchemaKind::CodexAutomationRuns) => (
+                "automation_runs",
+                "thread_id",
+                "WHERE COALESCE(thread_id, '') <> ''".to_string(),
+            ),
+            _ => anyhow::bail!("Unsupported local storage schema"),
+        };
+        let sql = format!("SELECT {id_column} FROM {table} {filter} ORDER BY {id_column}");
+        let mut stmt = db.prepare(&sql)?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     fn list_codex_threads(
@@ -248,9 +350,11 @@ impl SQLiteStorageAdapter {
             "NULL"
         };
         let rollout_path = optional_column_expression(&columns, "rollout_path", "''");
+        let child_thread_filter = codex_thread_filter(db)?;
         let sql = format!(
             "SELECT id, {title}, {cwd}, {model_provider}, {archived}, {updated_at_ms}, {rollout_path}
              FROM threads
+             {child_thread_filter}
              ORDER BY COALESCE({updated_at_ms}, 0) DESC, id DESC
              LIMIT ?1"
         );
@@ -316,7 +420,12 @@ impl SQLiteStorageAdapter {
         let result = (|| -> anyhow::Result<DeleteResult> {
             let backups = undo_backups(&self.backup_store, token)?;
             let session_id = backups[0]["session_id"].as_str().unwrap_or("").to_string();
-            restore_backups(&backups, &self.db_path, &self.allowed_db_paths)?;
+            restore_backups(
+                &backups,
+                &self.db_path,
+                &self.allowed_db_paths,
+                self.codex_home.as_deref(),
+            )?;
             Ok(DeleteResult {
                 status: DeleteStatus::Undone,
                 session_id,
@@ -605,6 +714,24 @@ impl SQLiteStorageAdapter {
         if !file_backups.is_empty() {
             tables.insert("__files".to_string(), Value::Array(file_backups.clone()));
         }
+        let session_index_lines = self
+            .codex_home
+            .as_deref()
+            .and_then(|home| {
+                crate::provider_sync::session_index_lines_for_thread(home, &thread_id).ok()
+            })
+            .unwrap_or_default();
+        if !session_index_lines.is_empty() {
+            tables.insert(
+                "__session_index".to_string(),
+                Value::Array(
+                    session_index_lines
+                        .iter()
+                        .map(|line| Value::String(line.clone()))
+                        .collect(),
+                ),
+            );
+        }
         let token =
             self.backup_store
                 .write_backup(&thread_id, &self.db_path, Value::Object(tables))?;
@@ -650,19 +777,32 @@ impl SQLiteStorageAdapter {
                 }
             }
         }
+        let session_index_note = self
+            .codex_home
+            .as_deref()
+            .and_then(|home| {
+                crate::provider_sync::remove_session_index_entry(home, &thread_id)
+                    .err()
+                    .map(|error| format!("session_index.jsonl 清理失败：{error}"))
+            });
         if !file_errors.is_empty() {
+            let mut message = format!("本地数据库已删除，但文件删除失败：{}", file_errors.join("; "));
+            if let Some(note) = session_index_note.as_deref() {
+                message = format!("{message}；{note}");
+            }
             return Ok(DeleteResult {
                 status: DeleteStatus::Failed,
                 session_id: thread_id,
-                message: format!(
-                    "本地数据库已删除，但文件删除失败：{}",
-                    file_errors.join("; ")
-                ),
+                message,
                 undo_token: Some(token.clone()),
                 backup_path: Some(backup_path.to_string_lossy().to_string()),
             });
         }
-        Ok(local_deleted(&thread_id, &token, &backup_path))
+        let mut result = local_deleted(&thread_id, &token, &backup_path);
+        if let Some(note) = session_index_note.as_deref() {
+            result.message = format!("{}；{}", result.message, note);
+        }
+        Ok(result)
     }
 
     fn delete_codex_automation_run(
@@ -890,6 +1030,7 @@ fn restore_backups(
     backups: &[Value],
     fallback_db_path: &Path,
     allowed_db_paths: &[PathBuf],
+    codex_home: Option<&Path>,
 ) -> anyhow::Result<()> {
     for backup in backups {
         let Some(tables) = backup["tables"].as_object() else {
@@ -926,6 +1067,18 @@ fn restore_backups(
                     fs::create_dir_all(parent)?;
                 }
                 fs::write(path, bytes)?;
+            }
+        }
+        if let Some(entries) = tables.get("__session_index").and_then(Value::as_array) {
+            let lines = entries
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect::<Vec<_>>();
+            if !lines.is_empty() {
+                if let Some(home) = codex_home {
+                    let _ = crate::provider_sync::restore_session_index_entries(home, &lines);
+                }
             }
         }
     }
@@ -1060,6 +1213,7 @@ fn validate_restore_tables(tables: &Map<String, Value>) -> anyhow::Result<()> {
         "automation_runs",
         "inbox_items",
         "__files",
+        "__session_index",
     ];
     for table in tables.keys() {
         if !allowed.contains(&table.as_str()) {

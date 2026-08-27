@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use base64::Engine;
+use futures_util::stream::FuturesUnordered;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio_tungstenite::connect_async;
@@ -25,6 +26,69 @@ pub type BridgeHandler = Arc<
 >;
 
 static NEXT_MESSAGE_ID: AtomicU64 = AtomicU64::new(100);
+
+/// Bridge 会话按注入目标分代。
+///
+/// 同一目标再次安装 Bridge 时，旧会话会在下一次消息循环中退出并关闭 socket，
+/// 避免多份 CDP 会话同时应答同一个页面请求。不同目标互不影响。
+static NEXT_BRIDGE_GENERATION: AtomicU64 = AtomicU64::new(1);
+static CURRENT_BRIDGE_GENERATIONS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, u64>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+#[derive(Clone)]
+struct BridgeGeneration {
+    target: String,
+    id: u64,
+}
+
+type PendingBridgeCall = Pin<Box<dyn Future<Output = CompletedBridgeCall> + Send>>;
+
+struct CompletedBridgeCall {
+    request_id: String,
+    generation: Option<BridgeGeneration>,
+    response: Result<Value, String>,
+}
+
+fn next_bridge_generation(target: &str) -> BridgeGeneration {
+    BridgeGeneration {
+        target: target.to_string(),
+        id: NEXT_BRIDGE_GENERATION.fetch_add(1, Ordering::SeqCst),
+    }
+}
+
+fn publish_bridge_generation(generation: &BridgeGeneration) -> bool {
+    let mut generations = CURRENT_BRIDGE_GENERATIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if generations
+        .get(&generation.target)
+        .is_some_and(|current| *current > generation.id)
+    {
+        return false;
+    }
+    generations.insert(generation.target.clone(), generation.id);
+    true
+}
+
+fn bridge_generation_is_current(generation: &BridgeGeneration) -> bool {
+    CURRENT_BRIDGE_GENERATIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&generation.target)
+        .is_some_and(|current| *current == generation.id)
+}
+
+fn release_bridge_generation(generation: &BridgeGeneration) {
+    let mut generations = CURRENT_BRIDGE_GENERATIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if generations
+        .get(&generation.target)
+        .is_some_and(|current| *current == generation.id)
+    {
+        generations.remove(&generation.target);
+    }
+}
 
 pub fn build_bridge_script(binding_name: &str) -> String {
     format!(
@@ -192,6 +256,8 @@ pub async fn install_bridge(
 ) -> anyhow::Result<()> {
     let socket = connect_cdp_websocket(websocket_url).await?;
     let mut session = CdpSession::new(socket).with_handler(handler);
+    let generation = next_bridge_generation(websocket_url);
+    session = session.with_generation(generation.clone());
 
     session.send_command(1, "Runtime.enable", json!({})).await?;
     session
@@ -236,39 +302,51 @@ pub async fn install_bridge(
             .await?;
     }
 
-    session.drain_binding_queue().await?;
+    if !publish_bridge_generation(&generation) {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "bridge.generation_superseded_before_publish",
+            json!({ "generation": generation.id }),
+        );
+        session.close().await;
+        return Ok(());
+    }
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "bridge.generation_published",
+        json!({ "generation": generation.id }),
+    );
 
-    let (writer, mut reader) = session.socket.split();
-    let writer = Arc::new(tokio::sync::Mutex::new(writer));
-    let handler = session.handler.clone().context("handler is missing")?;
-
+    let mut pending_calls = FuturesUnordered::new();
+    session.enqueue_binding_calls(&mut pending_calls);
     tokio::spawn(async move {
-        while let Some(message) = reader.next().await {
-            let message = match message {
-                Ok(m) => m,
-                Err(_) => break,
-            };
-            let Message::Text(text) = message else {
-                continue;
-            };
-            let value: Value = match serde_json::from_str(&text) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
+        loop {
+            if !bridge_generation_is_current(&generation) {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "bridge.generation_superseded",
+                    json!({ "generation": generation.id }),
+                );
+                break;
+            }
 
-            if value.get("method").and_then(Value::as_str) == Some("Runtime.bindingCalled") {
-                let handler = handler.clone();
-                let writer = writer.clone();
-                tokio::spawn(async move {
-                    if let Err(err) = handle_concurrent_binding_call(value, handler, writer).await {
-                        let _ = crate::diagnostic_log::append_diagnostic_log(
-                            "bridge.concurrent_call_error",
-                            json!({ "error": err.to_string() }),
-                        );
+            session.enqueue_binding_calls(&mut pending_calls);
+            tokio::select! {
+                completed = pending_calls.next(), if !pending_calls.is_empty() => {
+                    let Some(completed) = completed else {
+                        continue;
+                    };
+                    if session.finish_binding_call(completed).await.is_err() {
+                        break;
                     }
-                });
+                }
+                message = session.next_message() => {
+                    match message {
+                        Ok(Some(_)) => {}
+                        Ok(None) | Err(_) => break,
+                    }
+                }
             }
         }
+        session.close().await;
+        release_bridge_generation(&generation);
     });
 
     Ok(())
@@ -330,6 +408,7 @@ struct CdpSession<S> {
     responses: HashMap<u64, Value>,
     binding_calls: VecDeque<Value>,
     handler: Option<BridgeHandler>,
+    generation: Option<BridgeGeneration>,
 }
 
 impl<S> CdpSession<S>
@@ -346,12 +425,29 @@ where
             responses: HashMap::new(),
             binding_calls: VecDeque::new(),
             handler: None,
+            generation: None,
         }
     }
 
     fn with_handler(mut self, handler: BridgeHandler) -> Self {
         self.handler = Some(handler);
         self
+    }
+
+    fn with_generation(mut self, generation: BridgeGeneration) -> Self {
+        self.generation = Some(generation);
+        self
+    }
+
+    fn is_current(&self) -> bool {
+        self.generation
+            .as_ref()
+            .is_none_or(bridge_generation_is_current)
+    }
+
+    async fn close(&mut self) {
+        let _ = self.socket.send(Message::Close(None)).await;
+        let _ = self.socket.close().await;
     }
 
     async fn send_command(
@@ -443,73 +539,117 @@ where
         Ok(Some(value))
     }
 
-    async fn drain_binding_queue(&mut self) -> anyhow::Result<()> {
+    fn enqueue_binding_calls(&mut self, pending_calls: &mut FuturesUnordered<PendingBridgeCall>) {
         while let Some(message) = self.binding_calls.pop_front() {
-            self.route_binding_call(message).await?;
+            self.enqueue_binding_call(message, pending_calls);
         }
-        Ok(())
     }
 
-    fn route_binding_call(
+    fn enqueue_binding_call(
         &mut self,
         message: Value,
-    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + '_>> {
-        Box::pin(async move {
-            let Some(handler) = self.handler.clone() else {
-                return Ok(());
-            };
-
-            let Some(payload_text) = message
-                .get("params")
-                .and_then(|params| params.get("payload"))
-                .and_then(Value::as_str)
-            else {
-                return Ok(());
-            };
-
-            let parsed: Value = match serde_json::from_str(payload_text) {
-                Ok(parsed) => parsed,
-                Err(error) => {
-                    if let Some(request_id) = extract_string_field(payload_text, "id") {
-                        self.reject_bridge_request(
-                            &request_id,
-                            &format!("failed to parse bridge payload: {error}"),
-                        )
-                        .await?;
-                    }
-                    return Ok(());
-                }
-            };
-            self.route_parsed_binding_call(&handler, parsed).await
-        })
-    }
-
-    async fn route_parsed_binding_call(
-        &mut self,
-        handler: &BridgeHandler,
-        parsed: Value,
-    ) -> anyhow::Result<()> {
-        let Some(request_id) = parsed.get("id").and_then(Value::as_str) else {
-            return Ok(());
+        pending_calls: &mut FuturesUnordered<PendingBridgeCall>,
+    ) {
+        let Some(handler) = self.handler.clone() else {
+            return;
         };
+
+        let Some(payload_text) = message
+            .get("params")
+            .and_then(|params| params.get("payload"))
+            .and_then(Value::as_str)
+        else {
+            return;
+        };
+
+        let parsed: Value = match serde_json::from_str(payload_text) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                let Some(request_id) = extract_string_field(payload_text, "id") else {
+                    return;
+                };
+                self.enqueue_completed_binding_call(
+                    request_id,
+                    Err(format!("failed to parse bridge payload: {error}")),
+                    pending_calls,
+                );
+                return;
+            }
+        };
+        let Some(request_id) = parsed.get("id").and_then(Value::as_str).map(str::to_string) else {
+            return;
+        };
+        if !self.is_current() {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "bridge.stale_request_dropped",
+                json!({
+                    "request_id": request_id,
+                    "generation": self.generation.as_ref().map(|generation| generation.id)
+                }),
+            );
+            return;
+        }
         let path = parsed
             .get("path")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
         let payload = parsed.get("payload").cloned().unwrap_or_else(|| json!({}));
+        let generation = self.generation.clone();
 
-        match handler(path, payload).await {
-            Ok(result) => {
-                self.resolve_bridge_request(request_id, &result).await?;
+        pending_calls.push(Box::pin(async move {
+            CompletedBridgeCall {
+                request_id,
+                generation,
+                response: handler(path, payload)
+                    .await
+                    .map_err(|error| error.to_string()),
             }
-            Err(error) => {
-                self.reject_bridge_request(request_id, &error.to_string())
-                    .await?;
+        }));
+    }
+
+    fn enqueue_completed_binding_call(
+        &self,
+        request_id: String,
+        response: Result<Value, String>,
+        pending_calls: &mut FuturesUnordered<PendingBridgeCall>,
+    ) {
+        let generation = self.generation.clone();
+        pending_calls.push(Box::pin(async move {
+            CompletedBridgeCall {
+                request_id,
+                generation,
+                response,
             }
+        }));
+    }
+
+    async fn finish_binding_call(&mut self, completed: CompletedBridgeCall) -> anyhow::Result<()> {
+        if completed
+            .generation
+            .as_ref()
+            .is_some_and(|generation| !bridge_generation_is_current(generation))
+        {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "bridge.stale_response_dropped",
+                json!({
+                    "request_id": completed.request_id,
+                    "generation": completed.generation.as_ref().map(|generation| generation.id)
+                }),
+            );
+            return Ok(());
         }
 
-        Ok(())
+        match completed.response {
+            Ok(result) => {
+                self.resolve_bridge_request(&completed.request_id, &result)
+                    .await
+            }
+            Err(message) => {
+                self.reject_bridge_request(&completed.request_id, &message)
+                    .await
+            }
+        }
     }
 
     async fn resolve_bridge_request(
@@ -670,168 +810,4 @@ fn extract_string_field(input: &str, field: &str) -> Option<String> {
 
 fn next_message_id() -> u64 {
     NEXT_MESSAGE_ID.fetch_add(1, Ordering::Relaxed) + 1
-}
-
-async fn handle_concurrent_binding_call<W>(
-    message: Value,
-    handler: BridgeHandler,
-    writer: Arc<tokio::sync::Mutex<W>>,
-) -> anyhow::Result<()>
-where
-    W: futures_util::Sink<Message> + Unpin + Send + 'static,
-    W::Error: std::error::Error + Send + Sync + 'static,
-{
-    let Some(payload_text) = message
-        .get("params")
-        .and_then(|params| params.get("payload"))
-        .and_then(Value::as_str)
-    else {
-        return Ok(());
-    };
-
-    let parsed: Value = match serde_json::from_str(payload_text) {
-        Ok(parsed) => parsed,
-        Err(error) => {
-            if let Some(request_id) = extract_string_field(payload_text, "id") {
-                reject_bridge_request_concurrent(
-                    &request_id,
-                    &format!("failed to parse bridge payload: {error}"),
-                    &*writer,
-                )
-                .await?;
-            }
-            return Ok(());
-        }
-    };
-
-    let Some(request_id) = parsed.get("id").and_then(Value::as_str) else {
-        return Ok(());
-    };
-    let path = parsed
-        .get("path")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let payload = parsed.get("payload").cloned().unwrap_or_else(|| json!({}));
-
-    match handler(path, payload).await {
-        Ok(result) => {
-            resolve_bridge_request_concurrent(request_id, &result, &*writer).await?;
-        }
-        Err(error) => {
-            reject_bridge_request_concurrent(request_id, &error.to_string(), &*writer).await?;
-        }
-    }
-
-    Ok(())
-}
-
-async fn resolve_bridge_request_concurrent<W>(
-    request_id: &str,
-    result: &Value,
-    writer: &tokio::sync::Mutex<W>,
-) -> anyhow::Result<()>
-where
-    W: futures_util::Sink<Message> + Unpin + Send + 'static,
-    W::Error: std::error::Error + Send + Sync + 'static,
-{
-    let expression = resolve_bridge_expression(request_id, result)?;
-    let message_id = next_message_id();
-    let _ = crate::diagnostic_log::append_diagnostic_log(
-        "bridge.resolve_start",
-        json!({
-            "request_id": request_id,
-            "message_id": message_id,
-            "result_status": result.get("status").and_then(Value::as_str).unwrap_or("")
-        }),
-    );
-    let mut guard = writer.lock().await;
-    let sent = guard
-        .send(Message::Text(
-            json!({
-                "id": message_id,
-                "method": "Runtime.evaluate",
-                "params": runtime_evaluate_params(&expression),
-            })
-            .to_string()
-            .into(),
-        ))
-        .await;
-    match &sent {
-        Ok(_) => {
-            let _ = crate::diagnostic_log::append_diagnostic_log(
-                "bridge.resolve_ok",
-                json!({
-                    "request_id": request_id,
-                    "message_id": message_id
-                }),
-            );
-        }
-        Err(error) => {
-            let _ = crate::diagnostic_log::append_diagnostic_log(
-                "bridge.resolve_failed",
-                json!({
-                    "request_id": request_id,
-                    "message_id": message_id,
-                    "message": error.to_string()
-                }),
-            );
-        }
-    }
-    sent.map_err(|e| anyhow::anyhow!(e))
-}
-
-async fn reject_bridge_request_concurrent<W>(
-    request_id: &str,
-    message: &str,
-    writer: &tokio::sync::Mutex<W>,
-) -> anyhow::Result<()>
-where
-    W: futures_util::Sink<Message> + Unpin + Send + 'static,
-    W::Error: std::error::Error + Send + Sync + 'static,
-{
-    let expression = reject_bridge_expression(request_id, message)?;
-    let message_id = next_message_id();
-    let _ = crate::diagnostic_log::append_diagnostic_log(
-        "bridge.reject_start",
-        json!({
-            "request_id": request_id,
-            "message_id": message_id,
-            "message": message
-        }),
-    );
-    let mut guard = writer.lock().await;
-    let sent = guard
-        .send(Message::Text(
-            json!({
-                "id": message_id,
-                "method": "Runtime.evaluate",
-                "params": runtime_evaluate_params(&expression),
-            })
-            .to_string()
-            .into(),
-        ))
-        .await;
-    match &sent {
-        Ok(_) => {
-            let _ = crate::diagnostic_log::append_diagnostic_log(
-                "bridge.reject_ok",
-                json!({
-                    "request_id": request_id,
-                    "message_id": message_id
-                }),
-            );
-        }
-        Err(error) => {
-            let _ = crate::diagnostic_log::append_diagnostic_log(
-                "bridge.reject_failed",
-                json!({
-                    "request_id": request_id,
-                    "message_id": message_id,
-                    "error": error.to_string()
-                }),
-            );
-        }
-    }
-    sent.map_err(|e| anyhow::anyhow!(e))
 }
